@@ -1478,20 +1478,27 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
   var stream = null, track = null, seenAt = {};
   var video = $("video"), box = $("livebox"), note = $("liveNote");
   var COOLDOWN = 4000;            // ms sin volver a apuntar el mismo dorsal mientras sigue a la vista
-  var BIG = 1280, SMALL = 640;    // se alternan: la grande ve marcadores lejanos, la pequeña tolera mejor el movimiento
+  // Tamaños de análisis por fotograma, alternando los dos grupos. El umbral de la librería usa una ventana fija
+  // de 2 px, así que con imagen movida o desenfocada solo funcionan los tamaños pequeños; 960 cubre los marcadores
+  // pequeños y nítidos. (Medido: 1280 px falla con casi cualquier desenfoque.)
+  var SETS = [[480, 640], [400, 960]];
 
   // Detección en un Web Worker: la librería ArUco ya está en esta página, se reutiliza su código.
   function workerMain(MAX) {
     var det = new AR.Detector({ dictionaryName: "ARUCO_6X6_1000", maxHammingDistance: 2 });
     function per(c) { var s = 0; for (var i = 0; i < 4; i++) { var a = c[i], b = c[(i + 1) % 4]; s += Math.hypot(a.x - b.x, a.y - b.y); } return s; }
     self.onmessage = function (e) {
-      var m = e.data, out = [];
-      try {
-        det.detect({ width: m.w, height: m.h, data: new Uint8ClampedArray(m.buf) }).forEach(function (k) {
-          if (k.id >= 1 && k.id <= MAX) out.push({ id: k.id, p: per(k.corners) });
-        });
-      } catch (err) {}
-      self.postMessage(out);
+      var best = {};
+      e.data.forEach(function (m) {
+        try {
+          det.detect({ width: m.w, height: m.h, data: new Uint8ClampedArray(m.buf) }).forEach(function (k) {
+            if (k.id < 1 || k.id > MAX) return;
+            var p = per(k.corners) / m.w;          // tamaño relativo, comparable entre escalas
+            if (!best[k.id] || best[k.id].p < p) best[k.id] = { id: k.id, p: p };
+          });
+        } catch (err) {}
+      });
+      self.postMessage(Object.keys(best).map(function (id) { return best[id]; }));
     };
   }
   var worker = null, busy = false;
@@ -1515,12 +1522,20 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
   function grab() {
     var vw = video.videoWidth, vh = video.videoHeight;
     flip ^= 1;
-    var img = drawScaled(video, vw, vh, Math.min(flip ? BIG : SMALL, vw));
+    var imgs = SETS[flip].map(function (w) { return drawScaled(video, vw, vh, Math.min(w, vw)); });
     if (worker) {
       busy = true;
-      worker.postMessage({ w: img.width, h: img.height, buf: img.data.buffer }, [img.data.buffer]);
+      worker.postMessage(imgs.map(function (img) { return { w: img.width, h: img.height, buf: img.data.buffer }; }),
+        imgs.map(function (img) { return img.data.buffer; }));
     } else {
-      onResults(detectIn(img).map(function (m) { return { id: m.id, p: perimeter(m.corners) }; }));
+      var best = {};
+      imgs.forEach(function (img) {
+        detectIn(img).forEach(function (m) {
+          var p = perimeter(m.corners) / img.width;
+          if (!best[m.id] || best[m.id].p < p) best[m.id] = { id: m.id, p: p };
+        });
+      });
+      onResults(Object.keys(best).map(function (id) { return best[id]; }));
     }
   }
   function onResults(list) {
