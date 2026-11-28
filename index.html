@@ -78,6 +78,7 @@ input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; poin
 .log li .d { color: var(--warn); font-size: 13px; font-weight: 600; }
 .log .empty { color: var(--muted); font-size: 15px; }
 canvas.hidden { display: none; }
+[hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
 </style>
 </head>
@@ -99,6 +100,10 @@ canvas.hidden { display: none; }
       <button class="btn sec" id="sampleBtn" type="button">Probar con un ejemplo</button>
     </div>
     <div id="livebox"><video id="video" playsinline muted></video></div>
+    <div class="row" id="liveCtl" hidden>
+      <button class="btn sec" id="expBtn" type="button" hidden>Exposición rápida: no</button>
+      <button class="btn sec" id="torchBtn" type="button" hidden>Linterna: no</button>
+    </div>
     <div class="note" id="liveNote"></div>
   </div>
 
@@ -115,7 +120,7 @@ canvas.hidden { display: none; }
   <canvas id="work" class="hidden"></canvas>
 </main>
 
-<script>
+<script id="arlib">
 /*
 Copyright (c) 2011 Juan Mellado
 
@@ -1380,9 +1385,10 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
     for (i = 0; i < 4; i++) { var a = c[i], b = c[(i + 1) % 4]; s += Math.hypot(a.x - b.x, a.y - b.y); }
     return s;
   }
+  var detector = null;            // uno solo, reutilizado (crear uno por fotograma reserva memoria cada vez)
   function detectIn(imageData) {
-    var det = new AR.Detector({ dictionaryName: "ARUCO_6X6_1000", maxHammingDistance: 2 });
-    return det.detect(imageData).filter(function (m) { return m.id >= 1 && m.id <= MAX_ID; });
+    if (!detector) detector = new AR.Detector({ dictionaryName: "ARUCO_6X6_1000", maxHammingDistance: 2 });
+    return detector.detect(imageData).filter(function (m) { return m.id >= 1 && m.id <= MAX_ID; });
   }
   function drawScaled(src, sw, sh, w) {
     var h = Math.round(sh * w / sw);
@@ -1469,34 +1475,138 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
   });
 
   /* ---------- directo (solo si el navegador deja abrir la cámara) ---------- */
-  var stream = null, timer = null, lastId = null, lastAt = 0;
-  var video = $("video"), box = $("livebox");
+  var stream = null, track = null, seenAt = {};
+  var video = $("video"), box = $("livebox"), note = $("liveNote");
+  var COOLDOWN = 4000;            // ms sin volver a apuntar el mismo dorsal mientras sigue a la vista
+  var BIG = 1280, SMALL = 640;    // se alternan: la grande ve marcadores lejanos, la pequeña tolera mejor el movimiento
+
+  // Detección en un Web Worker: la librería ArUco ya está en esta página, se reutiliza su código.
+  function workerMain(MAX) {
+    var det = new AR.Detector({ dictionaryName: "ARUCO_6X6_1000", maxHammingDistance: 2 });
+    function per(c) { var s = 0; for (var i = 0; i < 4; i++) { var a = c[i], b = c[(i + 1) % 4]; s += Math.hypot(a.x - b.x, a.y - b.y); } return s; }
+    self.onmessage = function (e) {
+      var m = e.data, out = [];
+      try {
+        det.detect({ width: m.w, height: m.h, data: new Uint8ClampedArray(m.buf) }).forEach(function (k) {
+          if (k.id >= 1 && k.id <= MAX) out.push({ id: k.id, p: per(k.corners) });
+        });
+      } catch (err) {}
+      self.postMessage(out);
+    };
+  }
+  var worker = null, busy = false;
+  try {
+    var src = $("arlib").textContent + "\n;(" + workerMain.toString() + ")(" + MAX_ID + ");";
+    worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+    worker.onmessage = function (e) { busy = false; onResults(e.data); };
+    worker.onerror = function () { worker = null; busy = false; };   // sin worker: se detecta en el hilo principal
+  } catch (e) { worker = null; }
+
+  var flip = 0, nAnalysed = 0, statAt = 0;
+  function schedule() {
+    if (!stream) return;
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick); else requestAnimationFrame(tick);
+  }
+  function tick() {
+    if (!stream) return;
+    if (!busy && video.videoWidth) grab();
+    schedule();
+  }
+  function grab() {
+    var vw = video.videoWidth, vh = video.videoHeight;
+    flip ^= 1;
+    var img = drawScaled(video, vw, vh, Math.min(flip ? BIG : SMALL, vw));
+    if (worker) {
+      busy = true;
+      worker.postMessage({ w: img.width, h: img.height, buf: img.data.buffer }, [img.data.buffer]);
+    } else {
+      onResults(detectIn(img).map(function (m) { return { id: m.id, p: perimeter(m.corners) }; }));
+    }
+  }
+  function onResults(list) {
+    if (!stream) return;
+    var now = Date.now();
+    nAnalysed++;
+    if (now - statAt > 1000) {
+      if (statAt) note.textContent = "Directo · cámara " + video.videoWidth + "×" + video.videoHeight + " · " +
+        Math.round(nAnalysed * 1000 / (now - statAt)) + " análisis/s" + (worker ? "" : " (sin worker)");
+      statAt = now; nAnalysed = 0;
+    }
+    // todos los dorsales del fotograma; el más grande se apunta el último para que sea el que se ve
+    list.sort(function (a, b) { return a.p - b.p; }).forEach(function (m) {
+      var last = seenAt[m.id]; seenAt[m.id] = now;
+      if (last && now - last < COOLDOWN) return;
+      register(m.id, "directo");
+    });
+  }
+
+  /* ---------- ajustes de cámara (solo donde el navegador los ofrece, sobre todo Chrome en Android) ---------- */
+  var caps = {}, fastExp = false, torchOn = false;
+  try { fastExp = localStorage.getItem("dorsales-exp") === "1"; } catch (e) {}
+  function clamp(v, r) { return Math.max(r.min, Math.min(r.max, v)); }
+  function applyExposure() {
+    if (!track || !caps.exposureMode) return Promise.resolve();
+    var c;
+    if (fastExp && caps.exposureMode.indexOf("manual") >= 0 && caps.exposureTime) {
+      // exposureTime va en unidades de 100 µs: 30 ≈ 1/333 s, congela bastante a un corredor
+      c = { exposureMode: "manual", exposureTime: clamp(30, caps.exposureTime) };
+      if (caps.iso) c.iso = clamp(800, caps.iso);
+    } else if (caps.exposureMode.indexOf("continuous") >= 0) {
+      c = { exposureMode: "continuous" };
+    } else return Promise.resolve();
+    return track.applyConstraints({ advanced: [c] }).catch(function () {});
+  }
+  function setupControls() {
+    caps = {};
+    try { if (track.getCapabilities) caps = track.getCapabilities() || {}; } catch (e) {}
+    if (caps.focusMode && caps.focusMode.indexOf("continuous") >= 0)
+      track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(function () {});
+    var canExp = !!(caps.exposureMode && caps.exposureMode.indexOf("manual") >= 0 && caps.exposureTime);
+    var canTorch = !!caps.torch;
+    $("expBtn").hidden = !canExp; $("torchBtn").hidden = !canTorch;
+    $("liveCtl").hidden = !(canExp || canTorch);
+    $("expBtn").textContent = "Exposición rápida: " + (fastExp ? "sí" : "no");
+    torchOn = false; $("torchBtn").textContent = "Linterna: no";
+    if (canExp) applyExposure();
+  }
+  $("expBtn").addEventListener("click", function () {
+    fastExp = !fastExp;
+    try { localStorage.setItem("dorsales-exp", fastExp ? "1" : "0"); } catch (e) {}
+    this.textContent = "Exposición rápida: " + (fastExp ? "sí" : "no");
+    applyExposure();
+  });
+  $("torchBtn").addEventListener("click", function () {
+    var btn = this; torchOn = !torchOn;
+    if (!track) return;
+    track.applyConstraints({ advanced: [{ torch: torchOn }] })
+      .then(function () { btn.textContent = "Linterna: " + (torchOn ? "sí" : "no"); })
+      .catch(function () { torchOn = false; btn.textContent = "Linterna: no"; });
+  });
+
   function stopLive() {
-    if (timer) clearInterval(timer); timer = null;
     if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
-    stream = null; box.classList.remove("on"); $("liveBtn").textContent = "Escáner en directo";
+    stream = null; track = null; seenAt = {}; statAt = 0;
+    box.classList.remove("on"); $("liveCtl").hidden = true; note.textContent = "";
+    $("liveBtn").textContent = "Escáner en directo";
   }
   $("liveBtn").addEventListener("click", function () {
     if (stream) { stopLive(); return; }
-    var note = $("liveNote"); note.textContent = "";
+    note.textContent = "";
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       note.textContent = "Este navegador no permite la cámara en directo aquí. Usa «Escanear dorsal» para hacer una foto."; return;
     }
-    navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false }).then(function (s) {
-      stream = s; video.srcObject = s; box.classList.add("on"); $("liveBtn").textContent = "Parar escáner";
-      var p = video.play(); if (p && p.catch) p.catch(function () {});
-      timer = setInterval(function () {
-        if (!video.videoWidth) return;
-        var found = detectIn(drawScaled(video, video.videoWidth, video.videoHeight, Math.min(960, video.videoWidth)));
-        if (!found.length) return;
-        found.sort(function (a, b) { return perimeter(b.corners) - perimeter(a.corners); });
-        var id = found[0].id, now = Date.now();
-        if (id === lastId && now - lastAt < 4000) { lastAt = now; return; }
-        lastId = id; lastAt = now; register(id, "directo");
-      }, 200);
-    }).catch(function () {
-      note.textContent = "No se ha podido abrir la cámara en directo desde esta página. Usa «Escanear dorsal» para hacer una foto.";
-    });
+    var hi = { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } };
+    navigator.mediaDevices.getUserMedia({ video: hi, audio: false })
+      .catch(function () { return navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false }); })
+      .then(function (s) {
+        stream = s; track = s.getVideoTracks()[0]; video.srcObject = s;
+        box.classList.add("on"); $("liveBtn").textContent = "Parar escáner";
+        var p = video.play(); if (p && p.catch) p.catch(function () {});
+        setupControls();
+        schedule();
+      }).catch(function () {
+        note.textContent = "No se ha podido abrir la cámara en directo desde esta página. Usa «Escanear dorsal» para hacer una foto.";
+      });
   });
 
   /* ---------- lista ---------- */
