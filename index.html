@@ -56,6 +56,7 @@ button:focus-visible, input:focus-visible, label:focus-within { outline: 3px sol
 .result.bad { border-color: var(--warn); background: var(--warn-soft); }
 .result.bad .num { font-size: 42px; color: var(--warn); line-height: 1.15; padding: 28px 0; }
 .result.dup .meta { color: var(--warn); font-weight: 600; }
+.result.multi .num { font-size: clamp(56px, 17vw, 110px); line-height: 1.1; overflow-wrap: anywhere; }
 
 .actions { display: grid; gap: 10px; }
 .btn { display: flex; align-items: center; justify-content: center; border-radius: 12px; padding: 18px 16px; font-weight: 600; font-size: 19px; border: 2px solid var(--accent); background: var(--accent); color: var(--accent-ink); text-align: center; }
@@ -1377,7 +1378,10 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
   try { var saved = JSON.parse(localStorage.getItem("dorsales") || "[]"); if (Array.isArray(saved)) log = saved; } catch (e) {}
 
   function pad(n) { return (n < 10 ? "0" : "") + n; }
-  function clock(ts) { var d = new Date(ts); return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
+  function clock(ts) {          // hh:mm:ss.d (décimas)
+    var d = new Date(ts);
+    return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) + "." + Math.floor(d.getMilliseconds() / 100);
+  }
 
   /* ---------- detección ---------- */
   function perimeter(c) {
@@ -1424,16 +1428,28 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
     $("meta").textContent = meta || "";
     $("lbl").textContent = lbl || "Dorsal";
   }
-  function register(id, extra) {
-    var dup = log.some(function (x) { return x.id === id; });
-    log.unshift({ id: id, t: Date.now() });
+  // Apunta uno o varios dorsales con la misma hora y los muestra juntos en la tarjeta.
+  // ids: del que debe quedar más abajo en la lista al que debe quedar más arriba.
+  function registerGroup(ids, extra) {
+    var t = Date.now(), dups = [];
+    ids.forEach(function (id) {
+      if (log.some(function (x) { return x.id === id; })) dups.push(id);
+      log.unshift({ id: id, t: t });
+    });
     if (log.length > 500) log.length = 500;
     try { localStorage.setItem("dorsales", JSON.stringify(log)); } catch (e) {}
     renderLog();
-    show(dup ? "ok dup" : "ok", String(id),
-      (dup ? "Ya estaba leído. " : "") + "Hora " + clock(log[0].t) + (extra ? " · " + extra : ""));
-    try { if (navigator.vibrate) navigator.vibrate(dup ? [80, 60, 80] : 60); } catch (e) {}
+    var anyDup = dups.length > 0, meta;
+    if (ids.length === 1) {
+      meta = (anyDup ? "Ya estaba leído. " : "") + "Hora " + clock(t) + (extra ? " · " + extra : "");
+      show(anyDup ? "ok dup" : "ok", String(ids[0]), meta);
+    } else {
+      meta = "Hora " + clock(t) + (anyDup ? " · ya leídos antes: " + dups.join(", ") : "") + (extra ? " · " + extra : "");
+      show("ok multi" + (anyDup ? " dup" : ""), ids.slice().reverse().join(" · "), meta, ids.length + " dorsales a la vez");
+    }
+    try { if (navigator.vibrate) navigator.vibrate(anyDup ? [80, 60, 80] : (ids.length > 1 ? [60, 50, 60] : 60)); } catch (e) {}
   }
+  function register(id, extra) { registerGroup([id], extra); }
   function renderLog() {
     var ol = $("list"); ol.innerHTML = "";
     var seen = {}, i;
@@ -1458,8 +1474,10 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
       show("bad", "Sin lectura", "Acércate al marcador, que se vea entero y con buena luz. Vuelve a probar.", "No se ha leído");
       return;
     }
-    found.sort(function (a, b) { return perimeter(b.corners) - perimeter(a.corners); });
-    register(found[0].id, found.length > 1 ? found.length + " marcadores en la foto, se muestra el más grande" : "");
+    found.sort(function (a, b) { return perimeter(a.corners) - perimeter(b.corners); });
+    var ids = [];
+    found.forEach(function (m) { if (ids.indexOf(m.id) < 0) ids.push(m.id); });
+    registerGroup(ids, "");
   }
   $("cam").addEventListener("change", function () {
     var f = this.files && this.files[0]; this.value = "";
@@ -1547,12 +1565,14 @@ AR.DICTIONARIES['ARUCO_6X6_1000'] = {
         Math.round(nAnalysed * 1000 / (now - statAt)) + " análisis/s" + (worker ? "" : " (sin worker)");
       statAt = now; nAnalysed = 0;
     }
-    // todos los dorsales del fotograma; el más grande se apunta el último para que sea el que se ve
+    // todos los dorsales nuevos del fotograma, con la misma hora; el más grande queda arriba en la lista
+    var fresh = [];
     list.sort(function (a, b) { return a.p - b.p; }).forEach(function (m) {
       var last = seenAt[m.id]; seenAt[m.id] = now;
       if (last && now - last < COOLDOWN) return;
-      register(m.id, "directo");
+      fresh.push(m.id);
     });
+    if (fresh.length) registerGroup(fresh, "directo");
   }
 
   /* ---------- ajustes de cámara (solo donde el navegador los ofrece, sobre todo Chrome en Android) ---------- */
